@@ -1,4 +1,38 @@
 import crypto from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
+import path from "node:path";
+
+let envLoaded = false;
+
+/** Muat .env lokal saat dijalankan di luar Vercel (tanpa dependensi dotenv). */
+function loadLocalEnv() {
+  if (envLoaded || process.env.VERCEL) return;
+  envLoaded = true;
+  const candidates = [
+    path.join(process.cwd(), ".env"),
+    path.resolve(process.cwd(), "..", ".env"),
+  ];
+  const file = candidates.find((f) => existsSync(f));
+  if (!file) return;
+
+  const text = readFileSync(file, "utf8").replace(/^\uFEFF/, "");
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#")) continue;
+    const m = line.replace(/^export\s+/, "").match(/^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/);
+    if (!m) continue;
+    let value = m[2] ?? "";
+    const quote = value[0];
+    if ((quote === '"' || quote === "'") && value.indexOf(quote, 1) > 0) {
+      value = value.slice(1, value.indexOf(quote, 1));
+    } else {
+      value = value.replace(/\s+#.*$/, "").trim();
+    }
+    if (process.env[m[1]] === undefined) {
+      process.env[m[1]] = value;
+    }
+  }
+}
 
 export interface TakoConfig {
   takoBaseUrl: string;
@@ -17,6 +51,7 @@ export interface TakoConfig {
 }
 
 export function getConfig(): TakoConfig {
+  loadLocalEnv();
   return {
     takoBaseUrl: "https://tako.id",
     takoApiKey: (process.env.TAKO_API_KEY ?? "").trim(),
