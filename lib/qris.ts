@@ -16,25 +16,42 @@ const PNG_SIGNATURE = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
 const BROWSER_UA =
   "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36";
 
-// Cache in-memory agar request berulang tidak meluncurkan Chromium lagi
-const qrisCache = new Map<string, { qrisString: string; expiresAt: number }>();
-
-function getCachedQris(key: string): string | null {
-  const entry = qrisCache.get(key);
-  if (!entry) return null;
-  if (Date.now() > entry.expiresAt) {
-    qrisCache.delete(key);
-    return null;
-  }
-  return entry.qrisString;
+interface TxCacheEntry {
+  qrisString?: string;
+  paymentUrl?: string;
+  giftId?: string;
+  expiresAt: number;
 }
 
-function setCachedQris(key: string, qrisString: string, ttlMs = 15 * 60 * 1000) {
-  if (qrisCache.size > 500) {
-    const oldest = qrisCache.keys().next().value;
-    if (oldest) qrisCache.delete(oldest);
+// Cache in-memory agar request berulang tidak meluncurkan Chromium lagi
+// dan menyimpan paymentUrl/giftId jika GET /transactions/:id tidak mengembalikannya
+const txCache = new Map<string, TxCacheEntry>();
+
+export function getCachedTx(key: string): TxCacheEntry | null {
+  const entry = txCache.get(key);
+  if (!entry) return null;
+  if (Date.now() > entry.expiresAt) {
+    txCache.delete(key);
+    return null;
   }
-  qrisCache.set(key, { qrisString, expiresAt: Date.now() + ttlMs });
+  return entry;
+}
+
+export function setCachedTx(
+  key: string,
+  patch: Partial<Omit<TxCacheEntry, "expiresAt">>,
+  ttlMs = 30 * 60 * 1000,
+) {
+  if (txCache.size > 500) {
+    const oldest = txCache.keys().next().value;
+    if (oldest) txCache.delete(oldest);
+  }
+  const prev = txCache.get(key);
+  txCache.set(key, {
+    ...prev,
+    ...patch,
+    expiresAt: Date.now() + ttlMs,
+  });
 }
 
 function crc16Ccitt(str: string): string {
@@ -116,6 +133,29 @@ export function findQrisInAny(raw: string): string | null {
   return null;
 }
 
+function stretchContrast(png: PngImage): Uint8ClampedArray {
+  const { width, height, data } = png;
+  const lum = new Uint8Array(width * height);
+  let min = 255;
+  let max = 0;
+  for (let i = 0, p = 0; i < data.length; i += 4, p++) {
+    const l = Math.floor(((data[i] ?? 255) * 299 + (data[i + 1] ?? 255) * 587 + (data[i + 2] ?? 255) * 114) / 1000);
+    lum[p] = l;
+    if (l < min) min = l;
+    if (l > max) max = l;
+  }
+  const range = Math.max(1, max - min);
+  const out = new Uint8ClampedArray(data.length);
+  for (let i = 0, p = 0; i < out.length; i += 4, p++) {
+    const v = Math.floor((((lum[p] ?? 255) - min) * 255) / range);
+    out[i] = v;
+    out[i + 1] = v;
+    out[i + 2] = v;
+    out[i + 3] = 255;
+  }
+  return out;
+}
+
 function resizeSquarePng(png: PngImage, targetSize: number): PngImage {
   const out = new PNG({ width: targetSize, height: targetSize }) as PngImage;
   for (let y = 0; y < targetSize; y++) {
@@ -133,6 +173,17 @@ function resizeSquarePng(png: PngImage, targetSize: number): PngImage {
   return out;
 }
 
+function tryDecodePng(png: PngImage): string | null {
+  const raw = new Uint8ClampedArray(png.data.buffer, png.data.byteOffset, png.data.length);
+  const c1 = jsQR(raw, png.width, png.height, { inversionAttempts: "attemptBoth" });
+  if (c1?.data && isValidQris(c1.data)) return c1.data;
+
+  const stretched = stretchContrast(png);
+  const c2 = jsQR(stretched, png.width, png.height, { inversionAttempts: "attemptBoth" });
+  if (c2?.data && isValidQris(c2.data)) return c2.data;
+  return null;
+}
+
 export function decodeQrisFromPng(buf: Buffer): string | null {
   if (!Buffer.isBuffer(buf) || buf.length < 8 || !buf.subarray(0, 8).equals(PNG_SIGNATURE)) {
     return null;
@@ -143,16 +194,15 @@ export function decodeQrisFromPng(buf: Buffer): string | null {
   } catch {
     return null;
   }
-  let found = jsQR(new Uint8ClampedArray(png.data), png.width, png.height);
-  if (!found && png.width === png.height && png.width * 2 <= 2400) {
-    const scaled = resizeSquarePng(png, png.width * 2);
-    found = jsQR(new Uint8ClampedArray(scaled.data), scaled.width, scaled.height);
+  const direct = tryDecodePng(png);
+  if (direct) return direct;
+
+  if (png.width === png.height && png.width * 2 <= 2400) {
+    return tryDecodePng(resizeSquarePng(png, png.width * 2));
   }
-  if (!found?.data) return null;
-  return isValidQris(found.data) ? found.data : null;
+  return null;
 }
 
-/** Generate buffer PNG QRIS bersih dari qrisString (tanpa browser). */
 export function generateQrPng(qrisString: string, size = 512): Buffer {
   const qr = qrcode(0, "H");
   qr.addData(qrisString);
@@ -210,6 +260,31 @@ async function extractQrisFast(paymentUrl: string): Promise<string | null> {
       const decoded = decodeQrisFromPng(Buffer.from(m[1] ?? "", "base64"));
       if (decoded) return decoded;
     }
+
+    // Cek tag <img src="https://..."> jika mengarah langsung ke PNG QRIS
+    const imgUrls = new Set<string>();
+    for (const m of text.matchAll(/<img[^>]+?(?:src|data-src)=["']([^"']+)["']/gi)) {
+      const rawUrl = (m[1] ?? "").replace(/&amp;/gi, "&");
+      if (!rawUrl || rawUrl.startsWith("data:")) continue;
+      try {
+        imgUrls.add(new URL(rawUrl, res.url || paymentUrl).href);
+      } catch {
+        // abaikan
+      }
+    }
+    for (const imgUrl of [...imgUrls].slice(0, 5)) {
+      try {
+        const imgRes = await fetch(imgUrl, {
+          headers: { "User-Agent": BROWSER_UA, Referer: res.url || paymentUrl },
+          signal: AbortSignal.timeout(2500),
+        });
+        if (!imgRes.ok) continue;
+        const decoded = decodeQrisFromPng(Buffer.from(await imgRes.arrayBuffer()));
+        if (decoded) return decoded;
+      } catch {
+        // abaikan
+      }
+    }
   } catch {
     // lanjut ke Chromium ringan
   }
@@ -242,7 +317,6 @@ async function resolveBrowserLaunchConfig(packUrl: string) {
     };
   }
 
-  // Vercel Hobby / Serverless Linux: gunakan @sparticuz/chromium-min (ukuran bundle kecil)
   chromium.setGraphicsMode = false;
   const executablePath = await chromium.executablePath(packUrl);
   return {
@@ -262,7 +336,7 @@ async function resolveBrowserLaunchConfig(packUrl: string) {
 
 /**
  * Lapis 2: Fallback Chromium headless hemat CPU/RAM untuk Vercel Hobby Tier.
- * Memblokir CSS/font/media, viewport kecil 360x520, dan timeout ketat agar selesai <10s.
+ * Menangkap QRIS dari network response, <img>, <canvas>, maupun screenshot elemen QR.
  */
 async function extractQrisWithChromium(
   paymentUrl: string,
@@ -275,7 +349,7 @@ async function extractQrisWithChromium(
       executablePath: launchCfg.executablePath,
       headless: true,
       args: launchCfg.args,
-      defaultViewport: { width: 360, height: 520, deviceScaleFactor: 1 },
+      defaultViewport: { width: 420, height: 760, deviceScaleFactor: 2 },
     });
 
     const page = await browser.newPage();
@@ -283,7 +357,7 @@ async function extractQrisWithChromium(
     await page.setRequestInterception(true);
     page.on("request", (req) => {
       const rt = req.resourceType();
-      if (rt === "font" || rt === "media" || rt === "stylesheet") {
+      if (rt === "font" || rt === "media") {
         void req.abort();
       } else {
         void req.continue();
@@ -305,7 +379,7 @@ async function extractQrisWithChromium(
           if (q) foundQris = q;
         }
       } catch {
-        // abaikan response yang tidak terbaca
+        // abaikan
       }
     });
 
@@ -314,13 +388,13 @@ async function extractQrisWithChromium(
       timeout: Math.min(opts.timeoutMs, 6000),
     });
 
-    const deadline = Date.now() + Math.max(2000, opts.timeoutMs - 2500);
+    const deadline = Date.now() + Math.max(2500, opts.timeoutMs - 2000);
     while (!foundQris && Date.now() < deadline) {
       const domData = await page.evaluate(() => {
         const text = document.body?.innerText ?? "";
         const imgs = Array.from(document.querySelectorAll("img"))
           .map((img) => img.src)
-          .filter((src) => src.startsWith("data:image/png;base64,"));
+          .filter(Boolean);
         const canvases = Array.from(document.querySelectorAll("canvas"))
           .filter((c) => c.width >= 100 && c.height >= 100)
           .map((c) => {
@@ -341,6 +415,7 @@ async function extractQrisWithChromium(
       }
 
       for (const dataUrl of [...domData.imgs, ...domData.canvases]) {
+        if (!dataUrl.startsWith("data:image/png;base64,")) continue;
         const b64 = dataUrl.split(",")[1];
         if (!b64) continue;
         const decoded = decodeQrisFromPng(Buffer.from(b64, "base64"));
@@ -350,7 +425,35 @@ async function extractQrisWithChromium(
         }
       }
       if (foundQris) break;
-      await new Promise((r) => setTimeout(r, 300));
+
+      // Fallback screenshot elemen QR (<img>/<svg>/<canvas>) atau viewport agar aman untuk SVG/external img
+      const qrElements = await page.$$("canvas, svg, img");
+      for (const el of qrElements.slice(0, 6)) {
+        try {
+          const box = await el.boundingBox();
+          if (!box || box.width < 100 || box.height < 100) continue;
+          const shot = Buffer.from(await el.screenshot({ type: "png" }));
+          const decoded = decodeQrisFromPng(shot);
+          if (decoded) {
+            foundQris = decoded;
+            break;
+          }
+        } catch {
+          // abaikan elemen yang belum siap
+        }
+      }
+      if (foundQris) break;
+
+      await new Promise((r) => setTimeout(r, 400));
+    }
+
+    if (!foundQris) {
+      try {
+        const fullShot = Buffer.from(await page.screenshot({ type: "png" }));
+        foundQris = decodeQrisFromPng(fullShot);
+      } catch {
+        // abaikan
+      }
     }
 
     return foundQris;
@@ -366,19 +469,19 @@ export async function extractTakoQrisString(
   opts: { cacheKey?: string; timeoutMs: number; packUrl: string },
 ): Promise<string | null> {
   if (opts.cacheKey) {
-    const cached = getCachedQris(opts.cacheKey);
-    if (cached) return cached;
+    const cached = getCachedTx(opts.cacheKey);
+    if (cached?.qrisString) return cached.qrisString;
   }
 
   const fast = await extractQrisFast(paymentUrl);
   if (fast) {
-    if (opts.cacheKey) setCachedQris(opts.cacheKey, fast);
+    if (opts.cacheKey) setCachedTx(opts.cacheKey, { qrisString: fast, paymentUrl });
     return fast;
   }
 
   const fromBrowser = await extractQrisWithChromium(paymentUrl, opts);
   if (fromBrowser && opts.cacheKey) {
-    setCachedQris(opts.cacheKey, fromBrowser);
+    setCachedTx(opts.cacheKey, { qrisString: fromBrowser, paymentUrl });
   }
   return fromBrowser;
 }

@@ -1,7 +1,10 @@
 import express, { type NextFunction, type Request, type Response } from "express";
 import {
   extractTakoQrisString,
+  findQrisInAny,
   generateQrPng,
+  getCachedTx,
+  setCachedTx,
 } from "../lib/qris.js";
 import {
   createGift,
@@ -234,13 +237,38 @@ async function createQrisPayment(req: Request, input: {
     message: input.message?.trim() || "",
   });
 
-  let qrisString: string | null = null;
-  if (method === "qris" && gift.paymentUrl) {
-    qrisString = await extractTakoQrisString(gift.paymentUrl, {
-      cacheKey: gift.transactionId,
-      timeoutMs: cfg.chromiumTimeoutMs,
-      packUrl: cfg.chromiumPackUrl,
+  if (gift.paymentUrl || gift.giftId) {
+    setCachedTx(gift.transactionId, {
+      paymentUrl: gift.paymentUrl,
+      giftId: gift.giftId,
     });
+  }
+
+  let qrisString: string | null = null;
+  if (method === "qris") {
+    if (gift.paymentUrl) {
+      qrisString = await extractTakoQrisString(gift.paymentUrl, {
+        cacheKey: gift.transactionId,
+        timeoutMs: cfg.chromiumTimeoutMs,
+        packUrl: cfg.chromiumPackUrl,
+      });
+    }
+    if (!qrisString) {
+      try {
+        const tx = await getTransaction(cfg, gift.transactionId);
+        qrisString = findQrisInAny(JSON.stringify(tx));
+        if (!qrisString && tx.paymentUrl && tx.paymentUrl !== gift.paymentUrl) {
+          setCachedTx(gift.transactionId, { paymentUrl: tx.paymentUrl });
+          qrisString = await extractTakoQrisString(tx.paymentUrl, {
+            cacheKey: gift.transactionId,
+            timeoutMs: cfg.chromiumTimeoutMs,
+            packUrl: cfg.chromiumPackUrl,
+          });
+        }
+      } catch {
+        // abaikan jika GET transaksi belum siap
+      }
+    }
   }
 
   const base = getBaseUrl(req, cfg.publicUrl);
@@ -315,24 +343,45 @@ router.get("/pay/:id", async (req, res, next) => {
 router.get("/pay/:id/qr", async (req, res, next) => {
   try {
     const cfg = getConfig();
-    const tx = await getTransaction(cfg, req.params.id);
-    if (!tx.paymentUrl) {
-      return res.status(404).json({ error: { code: "NO_PAYMENT_URL", message: "paymentUrl tidak tersedia." } });
-    }
-    const qrisString = await extractTakoQrisString(tx.paymentUrl, {
-      cacheKey: tx.id,
-      timeoutMs: cfg.chromiumTimeoutMs,
-      packUrl: cfg.chromiumPackUrl,
-    });
+    const id = req.params.id;
+    const cached = getCachedTx(id);
+    let qrisString = cached?.qrisString ?? null;
+    let paymentUrl =
+      (typeof req.query.paymentUrl === "string" ? req.query.paymentUrl : "") ||
+      cached?.paymentUrl ||
+      "";
+
     if (!qrisString) {
-      return res.status(502).json({ error: { code: "QR_NOT_FOUND", message: "Gagal mengekstrak QRIS dari Tako." } });
+      const tx = await getTransaction(cfg, id);
+      qrisString = findQrisInAny(JSON.stringify(tx));
+      if (tx.paymentUrl) paymentUrl = tx.paymentUrl;
+
+      if (!qrisString && paymentUrl) {
+        qrisString = await extractTakoQrisString(paymentUrl, {
+          cacheKey: id,
+          timeoutMs: cfg.chromiumTimeoutMs,
+          packUrl: cfg.chromiumPackUrl,
+        });
+      }
+      if (!qrisString && !paymentUrl) {
+        return res.status(404).json({
+          error: {
+            code: "NO_PAYMENT_URL",
+            message: "paymentUrl tidak tersedia di GET /transactions/:id maupun cache lokal.",
+          },
+        });
+      }
+    }
+
+    if (!qrisString) {
+      return res.status(502).json({ error: { code: "QR_NOT_FOUND", message: "Gagal mengekstrak QRIS dari Tako.", paymentUrl } });
     }
     if (req.query.as === "json") {
-      return res.json({ id: tx.id, qrisString, paymentUrl: tx.paymentUrl });
+      return res.json({ id, qrisString, paymentUrl: paymentUrl || null });
     }
     const png = generateQrPng(qrisString, cfg.qrSize);
     res.setHeader("Content-Type", "image/png");
-    res.setHeader("X-Transaction-Id", tx.id);
+    res.setHeader("X-Transaction-Id", id);
     res.setHeader("Cache-Control", "public, max-age=300");
     return res.send(png);
   } catch (err) {
