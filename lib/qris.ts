@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import chromium from "@sparticuz/chromium-min";
 import jsQR from "jsqr";
 // @ts-expect-error pngjs lacks bundled .d.ts declarations
@@ -23,12 +23,49 @@ interface TxCacheEntry {
   expiresAt: number;
 }
 
-// Cache in-memory agar request berulang tidak meluncurkan Chromium lagi
+// Cache in-memory + /tmp agar request berulang tidak meluncurkan Chromium lagi
 // dan menyimpan paymentUrl/giftId jika GET /transactions/:id tidak mengembalikannya
 const txCache = new Map<string, TxCacheEntry>();
+const TX_CACHE_FILE = "/tmp/tako-tx-cache.json";
+
+function loadDiskCache() {
+  try {
+    if (!existsSync(TX_CACHE_FILE)) return;
+    const raw = JSON.parse(readFileSync(TX_CACHE_FILE, "utf8")) as Record<string, TxCacheEntry>;
+    const now = Date.now();
+    for (const [k, v] of Object.entries(raw)) {
+      if (v && typeof v.expiresAt === "number" && v.expiresAt > now && !txCache.has(k)) {
+        txCache.set(k, v);
+      }
+    }
+  } catch {
+    // abaikan jika /tmp tidak tersedia atau korup
+  }
+}
+
+function saveDiskCache() {
+  try {
+    const now = Date.now();
+    const out: Record<string, TxCacheEntry> = {};
+    for (const [k, v] of txCache.entries()) {
+      if (v.expiresAt > now) {
+        out[k] = v;
+      } else {
+        txCache.delete(k);
+      }
+    }
+    writeFileSync(TX_CACHE_FILE, JSON.stringify(out), "utf8");
+  } catch {
+    // abaikan jika filesystem read-only
+  }
+}
 
 export function getCachedTx(key: string): TxCacheEntry | null {
-  const entry = txCache.get(key);
+  let entry = txCache.get(key);
+  if (!entry) {
+    loadDiskCache();
+    entry = txCache.get(key);
+  }
   if (!entry) return null;
   if (Date.now() > entry.expiresAt) {
     txCache.delete(key);
@@ -52,6 +89,46 @@ export function setCachedTx(
     ...patch,
     expiresAt: Date.now() + ttlMs,
   });
+  saveDiskCache();
+}
+
+const PAYMENT_URL_KEYS = [
+  "paymentUrl",
+  "payment_url",
+  "checkoutUrl",
+  "checkout_url",
+  "payUrl",
+  "pay_url",
+  "redirectUrl",
+  "redirect_url",
+  "url",
+];
+
+/** Cari URL pembayaran secara rekursif dari respons API Tako. */
+export function findPaymentUrlInAny(value: unknown, depth = 0): string | null {
+  if (!value || depth > 6) return null;
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const found = findPaymentUrlInAny(item, depth + 1);
+      if (found) return found;
+    }
+    return null;
+  }
+  if (typeof value !== "object") return null;
+  const obj = value as Record<string, unknown>;
+  for (const key of PAYMENT_URL_KEYS) {
+    const v = obj[key];
+    if (typeof v === "string" && /^https?:\/\//i.test(v.trim())) {
+      return v.trim();
+    }
+  }
+  for (const v of Object.values(obj)) {
+    if (v && typeof v === "object") {
+      const found = findPaymentUrlInAny(v, depth + 1);
+      if (found) return found;
+    }
+  }
+  return null;
 }
 
 function crc16Ccitt(str: string): string {

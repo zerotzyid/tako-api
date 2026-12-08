@@ -1,6 +1,7 @@
 import express, { type NextFunction, type Request, type Response } from "express";
 import {
   extractTakoQrisString,
+  findPaymentUrlInAny,
   findQrisInAny,
   generateQrPng,
   getCachedTx,
@@ -141,7 +142,10 @@ router.get("/", (req, res) => {
         if (data.id) {
           lastId = data.id;
           btnStatus.disabled = false;
-          qrImg.src = "/api/pay/" + encodeURIComponent(data.id) + "/qr?key=" + encodeURIComponent(key);
+          const qrUrl = new URL(data.qr || ("/api/pay/" + encodeURIComponent(data.id) + "/qr"), location.origin);
+          if (key && !qrUrl.searchParams.has("key")) qrUrl.searchParams.set("key", key);
+          if (data.paymentUrl && !qrUrl.searchParams.has("paymentUrl")) qrUrl.searchParams.set("paymentUrl", data.paymentUrl);
+          qrImg.src = qrUrl.pathname + qrUrl.search;
           qrImg.style.display = "block";
         }
       } catch (e) {
@@ -272,7 +276,10 @@ async function createQrisPayment(req: Request, input: {
   }
 
   const base = getBaseUrl(req, cfg.publicUrl);
-  const keyParam = req.query.key ? `?key=${encodeURIComponent(String(req.query.key))}` : "";
+  const qrParams = new URLSearchParams();
+  if (req.query.key) qrParams.set("key", String(req.query.key));
+  if (gift.paymentUrl) qrParams.set("paymentUrl", gift.paymentUrl);
+  const qrQuery = qrParams.toString() ? `?${qrParams.toString()}` : "";
   return {
     id: gift.transactionId,
     giftId: gift.giftId,
@@ -281,7 +288,7 @@ async function createQrisPayment(req: Request, input: {
     status: "PENDING",
     paymentUrl: gift.paymentUrl,
     qrisString,
-    qr: `${base}/api/pay/${encodeURIComponent(gift.transactionId)}/qr${keyParam}`,
+    qr: `${base}/api/pay/${encodeURIComponent(gift.transactionId)}/qr${qrQuery}`,
   };
 }
 
@@ -325,6 +332,7 @@ router.get("/pay/:id", async (req, res, next) => {
   try {
     const cfg = getConfig();
     const tx = await getTransaction(cfg, req.params.id);
+    const paymentUrl = tx.paymentUrl || findPaymentUrlInAny(tx) || getCachedTx(req.params.id)?.paymentUrl;
     res.json({
       id: tx.id,
       status: tx.status === "success" ? "PAID" : tx.status.toUpperCase(),
@@ -332,7 +340,7 @@ router.get("/pay/:id", async (req, res, next) => {
       amount: tx.amount,
       price: tx.price,
       paymentMethod: tx.paymentMethod,
-      paymentUrl: tx.paymentUrl,
+      paymentUrl,
       createdAt: tx.createdAt,
     });
   } catch (err) {
@@ -347,27 +355,68 @@ router.get("/pay/:id/qr", async (req, res, next) => {
     const cached = getCachedTx(id);
     let qrisString = cached?.qrisString ?? null;
     let paymentUrl =
-      (typeof req.query.paymentUrl === "string" ? req.query.paymentUrl : "") ||
+      (typeof req.query.paymentUrl === "string" ? req.query.paymentUrl.trim() : "") ||
       cached?.paymentUrl ||
       "";
+    let giftId = cached?.giftId || "";
+    let triedPaymentUrl = "";
+
+    if (!qrisString && paymentUrl) {
+      triedPaymentUrl = paymentUrl;
+      setCachedTx(id, { paymentUrl });
+      qrisString = await extractTakoQrisString(paymentUrl, {
+        cacheKey: id,
+        timeoutMs: cfg.chromiumTimeoutMs,
+        packUrl: cfg.chromiumPackUrl,
+      });
+    }
 
     if (!qrisString) {
-      const tx = await getTransaction(cfg, id);
-      qrisString = findQrisInAny(JSON.stringify(tx));
-      if (tx.paymentUrl) paymentUrl = tx.paymentUrl;
+      let tx: Record<string, unknown> | null = null;
+      try {
+        tx = (await getTransaction(cfg, id)) as Record<string, unknown>;
+      } catch (err) {
+        if (!paymentUrl) throw err;
+      }
 
-      if (!qrisString && paymentUrl) {
+      if (tx) {
+        qrisString = findQrisInAny(JSON.stringify(tx));
+        const txPaymentUrl = findPaymentUrlInAny(tx);
+        if (txPaymentUrl) paymentUrl = txPaymentUrl;
+        if (!giftId && typeof tx.giftId === "string") giftId = tx.giftId;
+        if (!giftId && typeof tx.gift_id === "string") giftId = tx.gift_id;
+      }
+
+      if (!qrisString && !paymentUrl && giftId) {
+        try {
+          const gift = await getGift(cfg, giftId);
+          qrisString = findQrisInAny(JSON.stringify(gift));
+          const giftPaymentUrl = findPaymentUrlInAny(gift);
+          if (giftPaymentUrl) paymentUrl = giftPaymentUrl;
+        } catch {
+          // abaikan jika GET /gift/:id gagal
+        }
+      }
+
+      if (paymentUrl) {
+        setCachedTx(id, { paymentUrl, ...(giftId ? { giftId } : {}) });
+      }
+      if (qrisString) {
+        setCachedTx(id, { qrisString, ...(paymentUrl ? { paymentUrl } : {}) });
+      } else if (paymentUrl && paymentUrl !== triedPaymentUrl) {
         qrisString = await extractTakoQrisString(paymentUrl, {
           cacheKey: id,
           timeoutMs: cfg.chromiumTimeoutMs,
           packUrl: cfg.chromiumPackUrl,
         });
       }
+
       if (!qrisString && !paymentUrl) {
         return res.status(404).json({
           error: {
             code: "NO_PAYMENT_URL",
-            message: "paymentUrl tidak tersedia di GET /transactions/:id maupun cache lokal.",
+            message:
+              "paymentUrl tidak tersedia di GET /transactions/:id maupun cache lokal. Kirim ?paymentUrl=<url> dari hasil POST /pay.",
           },
         });
       }
