@@ -52,6 +52,110 @@ function requireAppKey(req: Request, res: Response, next: NextFunction) {
 
 const router = express.Router();
 
+router.get("/", (req, res) => {
+  const cfg = getConfig();
+  const base = getBaseUrl(req, cfg.publicUrl);
+  res.setHeader("Content-Type", "text/html; charset=utf-8");
+  res.send(`<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Tako QRIS API — Test Console</title>
+  <style>
+    :root { color-scheme: light dark; --bg:#fff; --fg:#000; --mut:#666; --line:#e5e5e5; --soft:#fafafa; }
+    @media (prefers-color-scheme: dark) { :root { --bg:#000; --fg:#ededed; --mut:#a1a1a1; --line:#262626; --soft:#0d0d0d; } }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: ui-sans-serif, system-ui, sans-serif; background: var(--bg); color: var(--fg); line-height: 1.5; }
+    .wrap { max-width: 720px; margin: 40px auto; padding: 0 20px; }
+    h1 { font-size: 22px; margin: 0 0 6px; letter-spacing: -0.02em; }
+    p { margin: 0 0 20px; color: var(--mut); font-size: 14px; }
+    .card { border: 1px solid var(--line); border-radius: 8px; padding: 16px; background: var(--soft); margin-bottom: 16px; }
+    label { display: block; font-size: 12px; color: var(--mut); margin-bottom: 4px; }
+    input { width: 100%; height: 36px; padding: 0 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--fg); font-size: 13px; margin-bottom: 10px; }
+    .row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+    button { height: 36px; padding: 0 14px; border-radius: 6px; border: 1px solid var(--fg); background: var(--fg); color: var(--bg); font-size: 13px; font-weight: 600; cursor: pointer; }
+    button.sec { background: var(--bg); color: var(--fg); border-color: var(--line); }
+    pre { margin: 12px 0 0; padding: 12px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); overflow-x: auto; font-size: 12px; }
+    code { font-family: ui-monospace, monospace; font-size: 12px; }
+    img { max-width: 240px; border-radius: 8px; border: 1px solid var(--line); margin-top: 12px; display: none; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <h1>Tako QRIS API</h1>
+    <p>Base URL: <code>${base}</code> — <a href="/api/health" style="color:inherit">/api/health</a></p>
+    <div class="card">
+      <label>APP_API_KEY</label>
+      <input id="key" type="password" placeholder="Masukkan APP_API_KEY" />
+      <div class="row">
+        <div>
+          <label>Nominal (IDR)</label>
+          <input id="amount" type="number" value="1000" min="1" />
+        </div>
+        <div>
+          <label>Nama</label>
+          <input id="name" type="text" value="Pelanggan" />
+        </div>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap">
+        <button id="btnCreate" type="button">Buat Transaksi &amp; QRIS</button>
+        <button id="btnStatus" type="button" class="sec" disabled>Cek Status</button>
+      </div>
+      <img id="qrImg" alt="QRIS" />
+      <pre id="out">Siap diuji.</pre>
+    </div>
+    <div class="card">
+      <div style="font-size:12px;font-weight:600;margin-bottom:8px">Endpoint Cepat</div>
+      <div style="font-size:12px;color:var(--mut);display:grid;gap:4px">
+        <div><code>GET  ${base}/api/health</code></div>
+        <div><code>GET  ${base}/api/pay?key=KUNCI&amp;amount=1000&amp;to=qr</code></div>
+        <div><code>POST ${base}/api/pay</code> (header <code>x-api-key</code>)</div>
+        <div><code>GET  ${base}/api/pay/:id?key=KUNCI</code></div>
+        <div><code>POST ${base}/api/webhook</code> (Tako Callback URL)</div>
+      </div>
+    </div>
+  </div>
+  <script>
+    let lastId = "";
+    const out = document.getElementById("out");
+    const qrImg = document.getElementById("qrImg");
+    const btnStatus = document.getElementById("btnStatus");
+    document.getElementById("btnCreate").onclick = async () => {
+      const key = document.getElementById("key").value.trim();
+      const amount = Number(document.getElementById("amount").value);
+      const name = document.getElementById("name").value.trim();
+      out.textContent = "Memproses...";
+      qrImg.style.display = "none";
+      try {
+        const res = await fetch("/api/pay", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "x-api-key": key },
+          body: JSON.stringify({ amount, name, method: "qris" })
+        });
+        const data = await res.json();
+        out.textContent = JSON.stringify(data, null, 2);
+        if (data.id) {
+          lastId = data.id;
+          btnStatus.disabled = false;
+          qrImg.src = "/api/pay/" + encodeURIComponent(data.id) + "/qr?key=" + encodeURIComponent(key);
+          qrImg.style.display = "block";
+        }
+      } catch (e) {
+        out.textContent = String(e);
+      }
+    };
+    btnStatus.onclick = async () => {
+      if (!lastId) return;
+      const key = document.getElementById("key").value.trim();
+      const res = await fetch("/api/pay/" + encodeURIComponent(lastId), { headers: { "x-api-key": key } });
+      out.textContent = JSON.stringify(await res.json(), null, 2);
+    };
+  </script>
+</body>
+</html>`);
+});
+
 router.get("/health", (_req, res) => {
   res.json({ ok: true, service: "tako-api", runtime: process.env.VERCEL ? "vercel" : "node", time: new Date().toISOString() });
 });
