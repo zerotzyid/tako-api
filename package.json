@@ -1,0 +1,28 @@
+{
+  "name": "tako-api",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Server API Tako QRIS ringan dengan fallback Chromium untuk Vercel Hobby tier",
+  "type": "module",
+  "scripts": {
+    "dev": "bun --watch api/index.ts",
+    "start": "node --experimental-strip-types api/index.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@sparticuz/chromium-min": "^131.0.1",
+    "express": "^4.21.2",
+    "jsqr": "^1.4.0",
+    "pngjs": "^7.0.0",
+    "puppeteer-core": "^24.4.0",
+    "qrcode-generator": "^1.4.4"
+  },
+  "devDependencies": {
+    "@types/express": "^5.0.0",
+    "@types/node": "^22.10.0",
+    "typescript": "^5.7.2"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}
